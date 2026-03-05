@@ -1,0 +1,44 @@
+---
+title: "Phase One Project"
+author: "Ross Wilkerson"
+date: "2026-02-16"
+output:
+  word_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)  
+Train_Data_Set_for_Power_Point_Presentation <- read_csv("C:/Users/rossw/OneDrive/train.csv")
+```
+
+
+## Dataset Overview 
+This dataset contains over 26,000 products tested under simulated real-world conditions. Each product includes multiple sensor measurements and a failure indicator. The purpose of this exploratory analysis is to identify which variables are associated with product failure.
+
+
+## Distribution of Product Failure 
+The following chart shows the number of products that failed versus those that did not fail.
+```{r Failure Bar Chart}
+ggplot(Train_Data_Set_for_Power_Point_Presentation, aes(x = factor(failure))) + geom_bar() + labs( title = "Distribution of Product Failure", x = "Failure (0 = No, 1 = Yes)", y = "Number of Products" )
+```
+
+
+## Chart Summary
+Failures appear relatively rare compared to successful products. This indicates most products perform reliably, but identifying the causes of failure is important to reduce operational risk and cost.
+
+
+## Loading Differences By Failure Outcome 
+Loading measures the amount of fluid absorbed during testing. The following chart compares loading values between failed and non-failed products.
+```{r Loading Box PLot}
+ggplot(Train_Data_Set_for_Power_Point_Presentation, aes(x = factor(failure), y = loading)) + geom_boxplot() + labs( title = "Loading Differences by Failure Outcome", x = "Failure (0 = No, 1 = Yes)", y = "Loading" )
+```
+
+
+## Chart Summary
+Products that failed generally show higher loading values than those that did not fail. This suggests that loading is strongly associated with failure risk and may serve as an important operational indicator.
+
+
+## Overall Summary of Product Failure Indicators 
+Exploratory analysis shows that product failures are relatively rare. However, loading levels are significantly higher among failed products, indicating loading is the strongest indicator of failure risk. Monitoring loading levels during testing could help identify failures earlier and reduce costs.

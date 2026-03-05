@@ -1,0 +1,306 @@
+---
+title: "Phase Two Project"
+author: "Ross Wilkerson"
+date: "2026-02-28"
+output: word_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(tidymodels)
+library(readr)
+library(vip)
+library(ranger)
+library(pROC)
+library(VIM)
+```
+```{r}
+getwd()
+file.exists("train.csv")
+file.exists("test.csv")
+```
+
+## Data Loading
+
+```{r}
+train <- read_csv("train.csv", show_col_types = FALSE)
+test  <- read_csv("test.csv", show_col_types = FALSE)
+train <- train %>%
+mutate(failure = factor(failure, levels = c("No", "Yes")))
+glimpse(train)
+glimpse(test)
+```
+I loaded the training dataset (train.csv) and the prediction dataset (test.csv). The training dataset includes the outcome variable failure (Yes/No), while the test dataset does not include failure because it is what we are trying to predict. I also converted failure into a factor so it is treated as a classification outcome. 
+
+## Exploratory Data Analysis
+
+### Structure and Summary
+
+The structure and summary of the dataset are examined to understand the number of observations, variable types, and potential missing values present in the dataset. This helps determine which variables require cleaning or transformation before modeling.
+
+```{r}
+glimpse(train)
+summary(train)
+```
+I reviewed the structure and summary of the training dataset to understand the number of observations, the variable types (numeric vs categorical), and whether any variables contain missing values. This step helps determine what preparation is needed before modeling.
+
+### Factor Conversion
+
+Some variables in the dataset may be stored as character values. These are converted to factors so they can be properly interpreted by machine learning algorithms.
+
+```{r}
+train <- train %>%
+  mutate_if(is.character, as.factor)
+```
+Any variables stored as text (character variables) were converted into factors so they can be handled properly during modeling. This is important because machine learning models interpret categorical variables differently than numeric measurements.
+
+### Missing Data Analysis
+
+Before handling missing values, it is important to visualize where missing values occur in the dataset. This helps determine whether row deletion, column deletion, or imputation is the most appropriate strategy.
+```{r}
+aggr(train,
+     col = c("navyblue","red"),
+     numbers = TRUE,
+     sortVars = TRUE,
+     labels = names(train),
+     cex.axis = .7,
+     gap = 3,
+     ylab = c("Missing Data","Pattern"))
+```
+The missing data visualization shows that only a small portion of observations contain missing values. Because no variables have a large proportion of missing data, imputation is preferred rather than removing entire rows or columns from the dataset.
+
+### Data Cleaning and Outlier Inspection
+Histograms and bar charts are used to inspect the distributions of key variables. This helps identify potential outliers or unusual values that could negatively affect model performance.
+```{r}
+ggplot(train, aes(loading)) +
+  geom_histogram(bins = 30, fill = "steelblue") +
+  labs(title = "Distribution of Loading Levels")
+```
+
+This histogram shows the distribution of loading values. I used this to check for unusual spikes or extreme values that might distort results. The overall shape suggests a normal operating range with some higher-end observations that may reflect stress conditions.
+```{r}
+ggplot(train, aes(measurement_7)) +
+  geom_histogram(bins = 30, fill = "steelblue") +
+  labs(title = "Distribution of Measurement 7")
+```
+
+This histogram shows the distribution of sensor measurement 7. The purpose is to see whether values are tightly clustered or widely spread, and whether extreme values exist that could be associated with failure risk.
+
+## Failure Disctribution Chart
+
+```{r}
+train %>%
+count(failure) %>%
+ggplot(aes(failure, n, fill = failure)) +
+geom_col() +
+labs(
+title = "Distribution of Product Failures",
+x = "Failure Status",
+y = "Count"
+) +
+theme_minimal()
+```
+
+This chart shows that failure cases occur less often than non-failure cases, meaning the dataset is imbalanced. Because failure is the minority class, accuracy alone can be misleading, which is why ROC AUC is also reported to measure how well the model separates failures from non-failures.
+
+## Loading vs Failure
+
+```{r}
+needed <- c("failure", "loading")
+missing <- setdiff(needed, names(train))
+if (length(missing) > 0) stop(paste("Missing columns:", paste(missing, collapse = ", ")))
+train %>%
+ggplot(aes(x = failure, y = loading, fill = failure)) +
+geom_boxplot() +
+labs(
+title = "Loading Levels by Failure Status",
+x = "Failure Status",
+y = "Loading"
+) +
+theme_minimal()
+```
+
+This boxplot compares loading levels for products that failed vs those that did not. Failed products tend to have higher loading values, which suggests higher operating stress is associated with failure risk. This supports why loading is one of the strongest predictors in the model.
+
+## Measurement 7 Vs Failure 
+
+```{r}
+needed <- c("failure", "measurement_7")
+missing <- setdiff(needed, names(train))
+if (length(missing) > 0) stop(paste("Missing columns:", paste(missing, collapse = ", ")))
+
+train %>%
+ggplot(aes(x = failure, y = measurement_7, fill = failure)) +
+geom_boxplot() +
+labs(
+title = "Measurement 7 by Failure Status",
+x = "Failure Status",
+y = "Measurement 7"
+) +
+theme_minimal()
+```
+
+This chart compares measurement 7 values across failed and non-failed products. Even if the difference is smaller than loading, any shift in the distribution provides predictive signal that the model can use to improve failure detection.
+
+## Split Training Data (internal validation)
+
+```{r}
+set.seed(502)
+data_split <- initial_split(train, prop = 0.80, strata = failure)
+train_data <- training(data_split)
+test_data  <- testing(data_split)
+```
+
+I split the training dataset into an 80% training portion and a 20% testing portion. This allows me to train the model on one part of the data and evaluate how well it performs on unseen data, which helps check if the model generalizes well.
+
+## Processing Recipe
+
+```{r}
+fail_rec <- recipe(failure ~ ., data = train_data) %>%
+update_role(id, new_role = "id") %>%
+step_impute_median(all_numeric_predictors()) %>%
+step_impute_mode(all_nominal_predictors()) %>%
+step_novel(all_nominal_predictors()) %>%
+step_unknown(all_nominal_predictors()) %>%
+step_dummy(all_nominal_predictors()) %>%
+step_zv(all_predictors())
+```
+
+I created a preprocessing recipe to prepare the data for modeling. The recipe imputes missing values (median for numeric, mode for categorical), handles new/unknown categories, converts categorical variables into dummy variables, and removes predictors with near-zero variation. This ensures the model receives clean, usable inputs
+
+## Cross-Validation Folds
+
+```{r}
+folds <- vfold_cv(train_data, v = 5, strata = failure)
+```
+
+I used 5-fold cross-validation on the training portion of the data to tune the model. Cross-validation gives a more reliable performance estimate than a single split because it tests the model on multiple different subsets.
+
+## Random Forest Model
+
+```{r}
+rf_model <- rand_forest(
+trees = 200,
+mtry  = tune(),
+min_n = tune()
+) %>%
+set_engine("ranger", importance = "impurity") %>%
+set_mode("classification")
+```
+
+I used a Random Forest classification model because it can capture complex relationships between sensor measurements and failure outcomes. It also provides variable importance scores that help identify which measurements are the strongest indicators of failure risk.
+
+## Workflow & Hyperparameter Tuning
+
+```{r}
+rf_workflow <- workflow() %>%
+add_recipe(fail_rec) %>%
+add_model(rf_model)
+set.seed(502)
+rf_tune <- tune_grid(
+rf_workflow,
+resamples = folds,
+grid = 5,
+metrics = metric_set(roc_auc, accuracy),
+control = control_grid(verbose = TRUE)
+)
+collect_metrics(rf_tune)
+```
+
+## Top Model
+
+```{r}
+best_params <- select_best(rf_tune, metric = "roc_auc")
+final_workflow <- finalize_workflow(rf_workflow, best_params)
+final_fit <- fit(final_workflow, data = train)
+```
+
+## Top 15 Predictors
+
+```{r}
+final_fit %>%
+extract_fit_parsnip() %>%
+vip(num_features = 15)
+```
+
+This variable importance plot shows the strongest predictors of product failure identified by the Random Forest model. Variables at the top (such as loading and several sensor measurements) contributed the most to correct failure predictions. These are the key “early warning” indicators of failure risk.
+
+## Model Performance Summary Table
+
+```{r}
+train_pred_class <- predict(final_fit, new_data = train_data, type = "class")
+
+train_results <- bind_cols(
+  train_data %>% select(failure),
+  train_pred_class
+)
+
+train_acc <- accuracy(train_results, truth = failure, estimate = .pred_class)
+
+train_pred_prob <- predict(final_fit, new_data = train_data, type = "prob")
+
+train_auc <- bind_cols(
+  train_data %>% select(failure),
+  train_pred_prob
+) %>%
+  roc_auc(truth = failure, .pred_Yes, event_level = "second")
+
+test_pred_class <- predict(final_fit, new_data = test_data, type = "class")
+
+test_results <- bind_cols(
+  test_data %>% select(failure),
+  test_pred_class
+)
+
+test_acc <- accuracy(test_results, truth = failure, estimate = .pred_class)
+
+test_pred_prob <- predict(final_fit, new_data = test_data, type = "prob")
+
+test_auc <- bind_cols(
+  test_data %>% select(failure),
+  test_pred_prob
+) %>%
+  roc_auc(truth = failure, .pred_Yes, event_level = "second")
+
+performance_summary <- tibble(
+  Dataset  = c("Training (80%)", "Testing (20%)"),
+  Accuracy = c(train_acc$.estimate, test_acc$.estimate),
+  ROC_AUC  = c(train_auc$.estimate, test_auc$.estimate)
+)
+performance_summary
+
+```
+
+The performance table summarizes model accuracy and ROC AUC for both the training and testing splits. Similar performance across training and testing suggests the model generalizes well and is not overfitting. ROC AUC values above 0.90 indicate strong ability to distinguish failure vs non-failure products.
+
+## Model Performance Chart 
+
+```{r}
+performance_summary %>%
+pivot_longer(cols = c(Accuracy, ROC_AUC)) %>%
+ggplot(aes(Dataset, value, fill = name)) +
+geom_col(position = "dodge") +
+labs(
+title = "Model Performance Comparison",
+y = "Score",
+x = ""
+) +
+theme_minimal()
+
+```
+
+This chart visually compares the accuracy and ROC AUC between training and testing. The goal is to show that model performance is consistent across datasets, supporting that it should perform reliably when predicting failures in new products.
+
+## Submission File 
+
+```{r}
+test_predictions <- predict(final_fit, new_data = test, type = "class")
+submission <- tibble(
+id = test$id,
+failure = test_predictions$.pred_class
+)
+write_csv(submission, "submission.csv")
+submission %>% slice_head(n = 10)
+```
+
